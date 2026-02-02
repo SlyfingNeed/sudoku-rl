@@ -22,7 +22,7 @@ from network import ActorCritic
 class PPOConfig:
     """PPO hyperparameters."""
     # Learning rates
-    learning_rate: float = 3e-4
+    learning_rate: float = 5e-4  # Increased for faster learning
     
     # PPO specific
     gamma: float = 0.99
@@ -32,9 +32,9 @@ class PPOConfig:
     
     # Loss coefficients
     vf_coef: float = 0.5
-    ent_coef: float = 0.01
-    ent_coef_decay: float = 0.995
-    min_ent_coef: float = 0.001
+    ent_coef: float = 0.005  # Lower to encourage exploitation faster
+    ent_coef_decay: float = 0.99  # Faster decay
+    min_ent_coef: float = 0.0001  # Lower minimum
     
     # Training
     n_epochs: int = 4
@@ -408,7 +408,8 @@ class PPOAgent:
     
     def load(self, path: str):
         """Load model checkpoint."""
-        checkpoint = torch.load(path, map_location=self.device)
+        # weights_only=False needed for PyTorch 2.6+ to load dataclass configs
+        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         self.actor_critic.load_state_dict(checkpoint['actor_critic_state_dict'])
         self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
         self.n_updates = checkpoint.get('n_updates', 0)

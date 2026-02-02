@@ -148,7 +148,7 @@ class SudokuEnv(gym.Env):
         
         # Check if action is masked (invalid)
         if not action_mask[action]:
-            reward = -1.0
+            reward = -0.1  # Reduced penalty to not dominate learning
             terminated = False
             truncated = self.step_count >= self.max_steps
             observation = self._get_observation()
@@ -173,6 +173,12 @@ class SudokuEnv(gym.Env):
         
         observation = self._get_observation()
         info = self._get_info()
+        
+        # Terminate early if no valid actions remain (dead-end)
+        if not terminated and not info['action_mask'].any():
+            reward = -1.0  # Penalty for reaching a dead-end
+            terminated = True
+            info['dead_end'] = True
         
         return observation, reward, terminated, truncated, info
     
@@ -399,8 +405,8 @@ class SudokuEnv(gym.Env):
         # Step penalty to encourage efficiency
         reward -= 0.01
         
-        # Base reward for valid placement
-        reward += 0.5
+        # Base reward for valid placement (increased to encourage valid moves)
+        reward += 1.0
         
         # Bonus for completing a row, column, or box
         if self._is_row_complete(row):

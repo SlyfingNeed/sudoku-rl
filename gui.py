@@ -7,6 +7,7 @@ Features:
 - Action confidence display
 - Training controls
 - Auto-refresh
+- Interactive Agent Advisor
 """
 
 import streamlit as st
@@ -15,10 +16,14 @@ import pandas as pd
 import time
 import threading
 import torch
-from typing import Dict, Optional
+import torch.nn.functional as F
+from typing import Dict, Optional, Tuple, List
+import os
 
 from trainer import SudokuTrainer
-from ppo_agent import PPOConfig
+from ppo_agent import PPOConfig, PPOAgent
+from sudoku_env import SudokuEnv
+from network import ActorCritic
 
 
 # Page configuration
@@ -197,6 +202,189 @@ def render_action_confidence(
     st.info("Action confidence visualization (requires full observation)")
 
 
+def get_agent_recommendations(
+    agent: PPOAgent,
+    env: SudokuEnv,
+    board: np.ndarray,
+    target_digit: int
+) -> List[Tuple[int, int, float]]:
+    """
+    Get agent's recommendations for placing a specific digit.
+    
+    Args:
+        agent: Trained PPO agent
+        env: Sudoku environment
+        board: Current 9x9 board state
+        target_digit: Digit to place (1-9)
+    
+    Returns:
+        List of (row, col, confidence) tuples sorted by confidence
+    """
+    # Set the board state in environment
+    env.current_board = board.copy()
+    env.fixed_cells = (board != 0).astype(np.float32)
+    
+    # Get observation and action mask
+    obs = env._get_observation()
+    action_mask = env._get_action_mask()
+    
+    # Get logits from agent
+    obs_tensor = torch.from_numpy(obs).float().unsqueeze(0).to(agent.device)
+    mask_tensor = torch.from_numpy(action_mask).bool().unsqueeze(0).to(agent.device)
+    
+    with torch.no_grad():
+        logits, value = agent.actor_critic(obs_tensor, mask_tensor)
+        probs = F.softmax(logits, dim=-1).squeeze(0).cpu().numpy()
+    
+    # Filter actions for the target digit
+    recommendations = []
+    for row in range(9):
+        for col in range(9):
+            action_idx = row * 81 + col * 9 + (target_digit - 1)
+            if action_mask[action_idx]:  # Only valid actions
+                confidence = probs[action_idx] * 100  # Convert to percentage
+                recommendations.append((row, col, confidence))
+    
+    # Sort by confidence (descending)
+    recommendations.sort(key=lambda x: x[2], reverse=True)
+    
+    return recommendations
+
+
+def render_interactive_board(
+    board: np.ndarray,
+    recommendations: Optional[List[Tuple[int, int, float]]] = None,
+    target_digit: Optional[int] = None,
+    top_k: int = 5
+):
+    """
+    Render Sudoku board with agent recommendations highlighted.
+    
+    Args:
+        board: 9x9 board
+        recommendations: List of (row, col, confidence) for the target digit
+        target_digit: The digit being recommended
+        top_k: Number of top recommendations to highlight
+    """
+    # Create recommendation lookup
+    rec_map = {}
+    if recommendations:
+        for i, (row, col, conf) in enumerate(recommendations[:top_k]):
+            rec_map[(row, col)] = (i + 1, conf)  # rank, confidence
+    
+    # Color scale for recommendations (green gradient)
+    colors = ['#1b5e20', '#2e7d32', '#388e3c', '#43a047', '#4caf50']
+    
+    html = '<table style="border-collapse: collapse; margin: auto;">'
+    
+    for i in range(9):
+        html += '<tr>'
+        for j in range(9):
+            digit = int(board[i, j])
+            
+            # Determine cell style
+            bg_color = '#ffffff'
+            text_color = '#000000'
+            font_weight = 'normal'
+            content = str(digit) if digit != 0 else ''
+            
+            if (i, j) in rec_map:
+                rank, conf = rec_map[(i, j)]
+                bg_color = colors[min(rank - 1, len(colors) - 1)]
+                text_color = '#ffffff'
+                font_weight = 'bold'
+                content = f'{target_digit}<br><span style="font-size:10px">{conf:.1f}%</span>'
+            elif digit != 0:
+                bg_color = '#e3f2fd'
+                text_color = '#1976d2'
+            
+            # Border styling
+            border_style = "border: 1px solid #999;"
+            if i % 3 == 0 and i != 0:
+                border_style += " border-top: 3px solid #333;"
+            if j % 3 == 0 and j != 0:
+                border_style += " border-left: 3px solid #333;"
+            if i == 8:
+                border_style += " border-bottom: 3px solid #333;"
+            if j == 8:
+                border_style += " border-right: 3px solid #333;"
+            if i == 0:
+                border_style += " border-top: 3px solid #333;"
+            if j == 0:
+                border_style += " border-left: 3px solid #333;"
+            
+            cell_style = f'''
+                width: 50px; height: 50px; text-align: center; 
+                font-size: 18px; font-weight: {font_weight};
+                background-color: {bg_color}; color: {text_color};
+                {border_style}
+            '''
+            
+            html += f'<td style="{cell_style}">{content}</td>'
+        html += '</tr>'
+    
+    html += '</table>'
+    st.markdown(html, unsafe_allow_html=True)
+
+
+def render_all_digit_heatmap(
+    agent: PPOAgent,
+    env: SudokuEnv,
+    board: np.ndarray
+) -> Dict[int, List[Tuple[int, int, float]]]:
+    """
+    Get recommendations for all digits.
+    
+    Returns:
+        Dictionary mapping digit -> list of (row, col, confidence)
+    """
+    all_recommendations = {}
+    for digit in range(1, 10):
+        recs = get_agent_recommendations(agent, env, board, digit)
+        all_recommendations[digit] = recs
+    return all_recommendations
+
+
+def load_trained_agent(checkpoint_path: str, device: torch.device) -> Optional[PPOAgent]:
+    """Load a trained agent from checkpoint."""
+    if not os.path.exists(checkpoint_path):
+        return None
+    
+    config = PPOConfig()
+    agent = PPOAgent(
+        obs_shape=(9, 9, 23),
+        action_dim=729,
+        config=config,
+        device=device
+    )
+    agent.load(checkpoint_path)
+    return agent
+
+
+def parse_puzzle_string(puzzle_str: str) -> Optional[np.ndarray]:
+    """
+    Parse a puzzle string into a 9x9 numpy array.
+    
+    Accepts formats:
+    - 81 characters (0 or . for empty)
+    - 9 lines of 9 characters
+    """
+    # Remove whitespace and newlines
+    cleaned = puzzle_str.replace(' ', '').replace('\n', '').replace('.', '0')
+    
+    if len(cleaned) != 81:
+        return None
+    
+    try:
+        board = np.array([int(c) for c in cleaned]).reshape(9, 9)
+        if np.all((board >= 0) & (board <= 9)):
+            return board
+    except:
+        pass
+    
+    return None
+
+
 def training_thread_func(trainer: SudokuTrainer, total_steps: int):
     """Function to run training in background thread."""
     trainer.train(total_steps=total_steps, log_interval=5)
@@ -206,6 +394,19 @@ def main():
     """Main Streamlit app."""
     
     st.title("🧩 Sudoku RL Training Dashboard")
+    
+    # Create tabs
+    tab1, tab2 = st.tabs(["📊 Training", "🤖 Agent Advisor"])
+    
+    with tab1:
+        render_training_tab()
+    
+    with tab2:
+        render_advisor_tab()
+
+
+def render_training_tab():
+    """Render the training dashboard tab."""
     st.markdown("Real-time visualization of PPO agent learning Sudoku")
     
     # Sidebar controls
@@ -429,6 +630,208 @@ def main():
         - **Spatial Attention**: Captures cell relationships
         - **Dual Heads**: Policy (729 actions) and Value (state estimation)
         """)
+
+
+def render_advisor_tab():
+    """Render the Agent Advisor interactive tab."""
+    st.subheader("🤖 Agent Advisor")
+    st.markdown("Input a Sudoku puzzle and let the agent suggest where to place your next number!")
+    
+    # Initialize session state for advisor
+    if 'advisor_agent' not in st.session_state:
+        st.session_state.advisor_agent = None
+    if 'advisor_board' not in st.session_state:
+        st.session_state.advisor_board = None
+    if 'advisor_env' not in st.session_state:
+        st.session_state.advisor_env = SudokuEnv(difficulty='easy')
+    
+    # Sidebar for advisor
+    st.sidebar.markdown("---")
+    st.sidebar.header("Agent Advisor Settings")
+    
+    # Load model
+    checkpoint_dir = './checkpoints'
+    checkpoints = []
+    if os.path.exists(checkpoint_dir):
+        checkpoints = [f for f in os.listdir(checkpoint_dir) if f.endswith('.pt')]
+        checkpoints.sort(reverse=True)
+    
+    if checkpoints:
+        selected_checkpoint = st.sidebar.selectbox(
+            "Select Model Checkpoint",
+            checkpoints,
+            index=0
+        )
+        checkpoint_path = os.path.join(checkpoint_dir, selected_checkpoint)
+        
+        if st.sidebar.button("🔄 Load Model"):
+            device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+            agent = load_trained_agent(checkpoint_path, device)
+            if agent:
+                st.session_state.advisor_agent = agent
+                st.sidebar.success(f"Loaded {selected_checkpoint}")
+            else:
+                st.sidebar.error("Failed to load model")
+    else:
+        st.sidebar.warning("No checkpoints found. Train a model first!")
+    
+    # Main content
+    col1, col2 = st.columns([2, 1])
+    
+    with col1:
+        st.markdown("### Input Puzzle")
+        
+        # Puzzle input method
+        input_method = st.radio(
+            "Input Method",
+            ["Generate Random", "Enter Puzzle String", "Manual Grid Input"],
+            horizontal=True
+        )
+        
+        if input_method == "Generate Random":
+            difficulty = st.selectbox("Difficulty", ['easy', 'medium', 'hard', 'expert'])
+            if st.button("🎲 Generate New Puzzle"):
+                env = SudokuEnv(difficulty=difficulty)
+                obs, _ = env.reset()
+                st.session_state.advisor_board = env.current_board.copy()
+                st.session_state.advisor_env = env
+        
+        elif input_method == "Enter Puzzle String":
+            st.markdown("""
+            Enter 81 characters (use 0 or . for empty cells):
+            """)
+            puzzle_str = st.text_area(
+                "Puzzle String",
+                placeholder="530070000600195000098000060800060003400803001700020006060000280000419005000080079",
+                height=100
+            )
+            if st.button("📥 Load Puzzle"):
+                board = parse_puzzle_string(puzzle_str)
+                if board is not None:
+                    st.session_state.advisor_board = board
+                    st.success("Puzzle loaded!")
+                else:
+                    st.error("Invalid puzzle format. Need exactly 81 digits (0-9).")
+        
+        else:  # Manual Grid Input
+            st.markdown("Enter digits (leave blank for empty):")
+            
+            # Create 9x9 grid of inputs
+            if st.session_state.advisor_board is None:
+                st.session_state.advisor_board = np.zeros((9, 9), dtype=int)
+            
+            board = st.session_state.advisor_board.copy()
+            
+            for box_row in range(3):
+                cols = st.columns(3)
+                for box_col in range(3):
+                    with cols[box_col]:
+                        # Create a 3x3 mini-grid
+                        for i in range(3):
+                            row = box_row * 3 + i
+                            mini_cols = st.columns(3)
+                            for j in range(3):
+                                col = box_col * 3 + j
+                                with mini_cols[j]:
+                                    val = board[row, col]
+                                    new_val = st.text_input(
+                                        f"Cell ({row},{col})",
+                                        value=str(val) if val != 0 else "",
+                                        max_chars=1,
+                                        key=f"cell_{row}_{col}",
+                                        label_visibility="collapsed"
+                                    )
+                                    try:
+                                        board[row, col] = int(new_val) if new_val else 0
+                                    except:
+                                        pass
+            
+            if st.button("✅ Confirm Grid"):
+                st.session_state.advisor_board = board
+                st.success("Grid updated!")
+    
+    with col2:
+        st.markdown("### Select Digit to Place")
+        
+        target_digit = st.selectbox(
+            "Which digit do you want to place?",
+            options=list(range(1, 10)),
+            format_func=lambda x: f"Digit {x}"
+        )
+        
+        top_k = st.slider("Show top N recommendations", 1, 9, 5)
+        
+        show_all = st.checkbox("Show all digits heatmap", value=False)
+    
+    st.markdown("---")
+    
+    # Show recommendations
+    if st.session_state.advisor_board is not None:
+        board = st.session_state.advisor_board
+        
+        st.markdown("### Current Puzzle with Agent Recommendations")
+        
+        if st.session_state.advisor_agent is not None:
+            agent = st.session_state.advisor_agent
+            env = st.session_state.advisor_env
+            
+            # Get recommendations for target digit
+            recommendations = get_agent_recommendations(agent, env, board, target_digit)
+            
+            if recommendations:
+                # Render board with recommendations
+                render_interactive_board(board, recommendations, target_digit, top_k)
+                
+                st.markdown(f"### Top Recommendations for Digit {target_digit}")
+                
+                # Create a nice table
+                rec_data = []
+                for i, (row, col, conf) in enumerate(recommendations[:top_k]):
+                    rec_data.append({
+                        "Rank": i + 1,
+                        "Position": f"Row {row + 1}, Column {col + 1}",
+                        "Confidence": f"{conf:.2f}%",
+                        "Cell": f"({row}, {col})"
+                    })
+                
+                if rec_data:
+                    st.table(pd.DataFrame(rec_data))
+                
+                # Show confidence bar chart
+                st.markdown("### Confidence Distribution")
+                chart_data = pd.DataFrame({
+                    'Position': [f"({r},{c})" for r, c, _ in recommendations[:top_k]],
+                    'Confidence (%)': [conf for _, _, conf in recommendations[:top_k]]
+                })
+                st.bar_chart(chart_data.set_index('Position'))
+                
+                # Show all digits heatmap
+                if show_all:
+                    st.markdown("### All Digits Overview")
+                    all_recs = render_all_digit_heatmap(agent, env, board)
+                    
+                    cols = st.columns(3)
+                    for digit in range(1, 10):
+                        with cols[(digit - 1) % 3]:
+                            recs = all_recs[digit]
+                            if recs:
+                                best = recs[0]
+                                st.metric(
+                                    f"Digit {digit}",
+                                    f"({best[0]}, {best[1]})",
+                                    f"{best[2]:.1f}% confidence"
+                                )
+                            else:
+                                st.metric(f"Digit {digit}", "N/A", "No valid positions")
+            else:
+                render_interactive_board(board)
+                st.warning(f"No valid positions for digit {target_digit}")
+        else:
+            # Just show the board without recommendations
+            render_interactive_board(board)
+            st.info("👆 Load a trained model to see agent recommendations")
+    else:
+        st.info("👆 Generate or input a puzzle to get started")
 
 
 if __name__ == "__main__":
